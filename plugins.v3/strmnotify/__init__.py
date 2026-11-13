@@ -35,7 +35,7 @@ class StrmNotify(_PluginBase):
     plugin_name = "STRM逐条通知"
     plugin_desc = "监控指定目录中的新 STRM，等待对应 NFO/封面后发送逐条媒体通知"
     plugin_icon = "https://raw.githubusercontent.com/ranzhigg/MoviePilot-Plugins/main/icons/StrmNotify.svg"
-    plugin_version = "3.0.4"
+    plugin_version = "3.0.5"
     plugin_author = "ranzhigg"
     author_url = "https://github.com/ranzhigg"
     plugin_config_prefix = "strmnotify_"
@@ -231,11 +231,18 @@ class StrmNotify(_PluginBase):
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """返回逐条通知配置表单与默认值。"""
-        fields = []
+        fields = [{
+            "component": "VAlert",
+            "props": {"type": "info", "variant": "tonal", "density": "comfortable", "border": "start", "class": "mb-3"},
+            "text": "App 端建议先填写容器内监控目录，再打开插件；保存后可在详情页查看扫描和待通知数量。",
+        }]
         for key, label in (("enabled", "启用插件"), ("image", "显示封面"),
                            ("year", "显示年份"), ("actors", "显示演员"),
                            ("tags", "显示标签"), ("filename", "显示文件名")):
-            fields.append({"component": "VSwitch", "props": {"model": key, "label": label}})
+            fields.append({
+                "component": "VSwitch",
+                "props": {"model": key, "label": label, "color": "primary", "inset": True, "hideDetails": True},
+            })
         fields.append({
             "component": "VTextarea",
             "props": {
@@ -245,28 +252,53 @@ class StrmNotify(_PluginBase):
                 "persistentHint": True,
                 "rows": 3,
                 "autoGrow": True,
+                "variant": "outlined",
+                "density": "comfortable",
+                "hideDetails": "auto",
+                "placeholder": "/config/media\n/config/strm",
             },
         })
-        for key, label in (("interval", "扫描间隔（秒，10–3600）"),
-                           ("wait", "等待 NFO/封面（秒，10–86400）"),
-                           ("batch", "每轮最多通知数（1–100）")):
-            fields.append({"component": "VTextField", "props": {"model": key, "label": label, "type": "number"}})
+        numeric_fields = []
+        for key, label, hint, low, high in ((
+            "interval", "扫描间隔（秒）", "10–3600 秒", 10, 3600),
+            ("wait", "等待 NFO/封面（秒）", "10–86400 秒", 10, 86400),
+            ("batch", "每轮最多通知数", "1–100 条", 1, 100)):
+            numeric_fields.append({
+                "component": "VCol",
+                "props": {"cols": 12, "sm": 4},
+                "content": [{
+                    "component": "VTextField",
+                    "props": {
+                        "model": key,
+                        "label": label,
+                        "type": "number",
+                        "min": low,
+                        "max": high,
+                        "hint": hint,
+                        "persistentHint": True,
+                        "variant": "outlined",
+                        "density": "comfortable",
+                        "hideDetails": "auto",
+                    },
+                }],
+            })
+        fields.append({"component": "VRow", "props": {"class": "mt-1 mb-1"}, "content": numeric_fields})
         fields.append({
             "component": "VSelect",
             "props": {
                 "model": "channel",
                 "label": "通知渠道",
+                "variant": "outlined",
+                "density": "comfortable",
+                "hideDetails": "auto",
                 "items": [{"title": "跟随 MP 通知配置", "value": ""}]
                 + [{"title": item.name, "value": item.value} for item in NotificationChannel],
             },
         })
         fields.append({
             "component": "VAlert",
-            "props": {"type": "info", "variant": "tonal"},
-            "content": [{
-                "component": "span",
-                "text": "新增 STRM 会按进入时间公平轮询各监控目录；仅在同名 NFO 有效后通知。封面缺失会在等待窗口内继续轮询，超时后发送无图通知。通知提交成功才会移除队列，发送异常会自动重试。",
-            }],
+            "props": {"type": "info", "variant": "tonal", "density": "comfortable", "border": "start", "class": "mt-2"},
+            "text": "新增 STRM 会按进入时间公平轮询各监控目录；仅在同名 NFO 有效后通知。封面缺失会在等待窗口内继续轮询，超时后发送无图通知。通知提交成功才会移除队列，发送异常会自动重试。",
         })
         return [{"component": "VForm", "content": fields}], dict(_DEFAULT_CONFIG)
 
@@ -290,12 +322,12 @@ class StrmNotify(_PluginBase):
         wait = self._number("wait", 120, 10, 86400)
         batch = self._number("batch", 10, 1, 100)
         content = [
-            {"component": "VAlert", "props": {"type": "success" if active else "info", "variant": "tonal", "class": "mb-4"},
+            {"component": "VAlert", "props": {"type": "success" if active else "info", "variant": "tonal", "density": "comfortable", "border": "start", "class": "mb-4"},
              "text": f"{status} · 每 {interval} 秒扫描 · 多目录公平轮询"},
-            {"component": "VRow", "content": [
-                {"component": "VCol", "props": {"cols": 4}, "content": [self._line(f"已记录 STRM\n{known}", "text-subtitle-1 font-weight-medium")]},
-                {"component": "VCol", "props": {"cols": 4}, "content": [self._line(f"待处理通知\n{pending}", "text-subtitle-1 font-weight-medium")]},
-                {"component": "VCol", "props": {"cols": 4}, "content": [self._line(f"单轮上限\n{batch}", "text-subtitle-1 font-weight-medium")]},
+            {"component": "VRow", "props": {"class": "mb-2"}, "content": [
+                {"component": "VCol", "props": {"cols": 12, "sm": 4}, "content": [{"component": "VCard", "props": {"variant": "outlined", "class": "h-100"}, "content": [{"component": "VCardText", "content": [self._line(f"已记录 STRM\n{known}", "text-subtitle-1 font-weight-medium")]}]}]},
+                {"component": "VCol", "props": {"cols": 12, "sm": 4}, "content": [{"component": "VCard", "props": {"variant": "outlined", "class": "h-100"}, "content": [{"component": "VCardText", "content": [self._line(f"待处理通知\n{pending}", "text-subtitle-1 font-weight-medium")]}]}]},
+                {"component": "VCol", "props": {"cols": 12, "sm": 4}, "content": [{"component": "VCard", "props": {"variant": "outlined", "class": "h-100"}, "content": [{"component": "VCardText", "content": [self._line(f"单轮上限\n{batch}", "text-subtitle-1 font-weight-medium")]}]}]},
             ]},
             {"component": "h3", "props": {"class": "mb-3 mt-2"}, "text": "监控目录"},
         ]
