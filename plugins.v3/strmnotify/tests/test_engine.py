@@ -15,15 +15,40 @@ spec.loader.exec_module(engine)
 class TestEngine(TestCase):
     """验证存量过滤、持久化重放与准确匹配"""
 
+    def test_initial_window_only_backfills_recent_files(self):
+        """首次接入时只回溯窗口内文件，避免把整库当作新增通知。"""
+        state = engine.reconcile(
+            None,
+            {"recent": 95, "old": 1, "future": 101},
+            100,
+            initial_window=10,
+        )
+        self.assertEqual(state["pending"], {"recent": 95})
+        self.assertEqual(sorted(state["files"]), ["future", "old", "recent"])
+
+    def test_rewritten_known_file_is_queued_again(self):
+        """同一路径被整理器重新生成后应再次通知。"""
+        state = engine.reconcile(None, {"file": 10}, 20)
+        state["pending"].clear()
+        state = engine.reconcile(state, {"file": 20}, 30)
+        self.assertEqual(state["pending"], {"file": 30})
+
+    def test_legacy_state_seeds_file_map_without_duplicate(self):
+        """旧版只有 known 的状态升级时只建立 mtime 基线，不在引擎层重复排队。"""
+        legacy = {"known": ["file"], "pending": {}}
+        state = engine.reconcile(legacy, {"file": 20}, 30)
+        self.assertEqual(state["pending"], {})
+        self.assertEqual(state["files"], {"file": 20.0})
+
     def test_baseline_addition_restart_and_rewrite(self):
         """存量与重写不通知，新文件跨重启保留待处理状态"""
         state = engine.reconcile(None, {"old": 1}, 10)
         self.assertEqual(state["pending"], {})
-        state = engine.reconcile(state, {"old": 9, "new": 2}, 20)
+        state = engine.reconcile(state, {"old": 1, "new": 2}, 20)
         self.assertEqual(state["pending"], {"new": 20})
-        self.assertEqual(engine.reconcile(state, {"old": 9, "new": 2}, 30), state)
+        self.assertEqual(engine.reconcile(state, {"old": 1, "new": 2}, 30), state)
         state["pending"].clear()
-        self.assertEqual(engine.reconcile(state, {"old": 9, "new": 2}, 40)["pending"], {})
+        self.assertEqual(engine.reconcile(state, {"old": 1, "new": 2}, 40)["pending"], {})
 
     def test_delete_and_recreate(self):
         """已观察到删除后重新创建的路径视作新条目"""

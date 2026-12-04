@@ -77,25 +77,64 @@ def metadata(path: Path, now: float) -> Optional[dict]:
     }
 
 
-def reconcile(previous: Optional[dict], files: Dict[str, float], now: float) -> dict:
-    """首次仅建立基线，后续只为新增路径加入待通知队列"""
+def reconcile(
+    previous: Optional[dict],
+    files: Dict[str, float],
+    now: float,
+    *,
+    initial_window: int = 0,
+) -> dict:
+    """记录文件修改时间，发现新增/重建 STRM，并支持首次扫描近期回溯。"""
+    normalized_files = {}
+    for path, modified in files.items():
+        try:
+            normalized_files[str(path)] = float(modified)
+        except (TypeError, ValueError):
+            continue
+
     if previous is None:
-        return {"known": sorted(files), "pending": {}}
+        pending = {}
+        if initial_window > 0:
+            for path, modified in normalized_files.items():
+                if 0 <= now - modified <= initial_window:
+                    pending[path] = min(modified, now)
+        return {
+            "known": sorted(normalized_files),
+            "files": dict(sorted(normalized_files.items())),
+            "pending": dict(sorted(pending.items())),
+        }
+
     known = {str(path) for path in previous.get("known", []) if str(path).strip()}
     previous_pending = previous.get("pending", {})
     pending = {
         str(path): started
         for path, started in previous_pending.items()
-        if str(path) in files
+        if str(path) in normalized_files
     } if isinstance(previous_pending, dict) else {}
-    for path in sorted(files.keys() - known):
+
+    previous_files = {}
+    raw_files = previous.get("files", {})
+    if isinstance(raw_files, dict):
+        for path, modified in raw_files.items():
+            try:
+                previous_files[str(path)] = float(modified)
+            except (TypeError, ValueError):
+                continue
+
+    for path in sorted(normalized_files.keys() - known):
         pending.setdefault(path, now)
+
+    # 同一路径被重新生成/覆盖时也重新排队；旧版状态没有 files 映射时只建立基线。
+    for path in sorted(normalized_files.keys() & known):
+        old_modified = previous_files.get(path)
+        if old_modified is not None and normalized_files[path] > old_modified + 1:
+            pending.setdefault(path, now)
+
     return {
-        "known": sorted(files),
+        "known": sorted(normalized_files),
+        "files": dict(sorted(normalized_files.items())),
         "pending": {path: pending[path] for path in sorted(pending)},
     }
-
-
 def pending_candidates(state: Dict[str, dict]) -> List[Tuple[float, str, str]]:
     """按进入待处理队列的时间返回所有目录候选，保证多目录轮询公平。"""
     candidates: List[Tuple[float, str, str]] = []

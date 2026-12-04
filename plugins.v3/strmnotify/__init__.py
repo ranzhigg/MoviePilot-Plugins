@@ -3,7 +3,7 @@
 from pathlib import Path
 from threading import RLock
 from time import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from apscheduler.triggers.interval import IntervalTrigger
 
@@ -19,7 +19,9 @@ _DEFAULT_CONFIG = {
     "paths": "",
     "interval": 30,
     "wait": 120,
-    "batch": 10,
+    "batch": 50,
+    "initial_window": 900,
+    "recovery_window": 172800,
     "channel": "",
     "image": True,
     "year": True,
@@ -27,6 +29,8 @@ _DEFAULT_CONFIG = {
     "tags": True,
     "filename": True,
 }
+_STATE_META_KEY = "__strmnotify_meta__"
+_STATE_VERSION = 2
 
 
 class StrmNotify(_PluginBase):
@@ -35,7 +39,7 @@ class StrmNotify(_PluginBase):
     plugin_name = "STRM逐条通知"
     plugin_desc = "监控指定目录中的新 STRM，等待对应 NFO/封面后发送逐条媒体通知"
     plugin_icon = "https://raw.githubusercontent.com/ranzhigg/MoviePilot-Plugins/main/icons/StrmNotify.svg"
-    plugin_version = "3.0.5"
+    plugin_version = "3.0.6"
     plugin_author = "ranzhigg"
     author_url = "https://github.com/ranzhigg"
     plugin_config_prefix = "strmnotify_"
@@ -96,12 +100,22 @@ class StrmNotify(_PluginBase):
 
     @staticmethod
     def _normalize_state(raw: Any) -> Dict[str, dict]:
-        """清理持久化状态，保留旧版本的目录键和待通知记录。"""
+        """清理持久化状态，兼容旧版 known/pending 队列并保留状态版本。"""
         if not isinstance(raw, dict):
             return {}
         state: Dict[str, dict] = {}
+        meta = raw.get(_STATE_META_KEY)
+        if isinstance(meta, dict):
+            try:
+                version = int(meta.get("version", 0))
+            except (TypeError, ValueError):
+                version = 0
+            state[_STATE_META_KEY] = {
+                "version": version,
+                "recovered": int(meta.get("recovered", 0) or 0),
+            }
         for root, record in raw.items():
-            if not isinstance(record, dict):
+            if root == _STATE_META_KEY or not isinstance(record, dict):
                 continue
             known = sorted({str(path) for path in record.get("known", []) if str(path).strip()})
             raw_pending = record.get("pending", {})
@@ -111,8 +125,105 @@ class StrmNotify(_PluginBase):
                     value = str(path).strip()
                     if value:
                         pending[value] = started
-            state[str(root)] = {"known": known, "pending": dict(sorted(pending.items()))}
+            has_files = "files" in record and isinstance(record.get("files"), dict)
+            raw_files = record.get("files", {})
+            files = {}
+            if isinstance(raw_files, dict):
+                for path, modified in raw_files.items():
+                    value = str(path).strip()
+                    if not value:
+                        continue
+                    try:
+                        files[value] = float(modified)
+                    except (TypeError, ValueError):
+                        continue
+            # 保留旧状态没有 files 映射这一事实，让 poll() 能识别并执行一次性补漏。
+            # 如果这里无条件补上空 files，升级迁移会误判为已迁移，导致历史漏通知无法恢复。
+            entry = {
+                "known": known,
+                "pending": dict(sorted(pending.items())),
+            }
+            if has_files:
+                entry["files"] = dict(sorted(files.items()))
+            state[str(root)] = entry
         return state
+
+    def _recent_notified_files(self) -> Optional[Set[str]]:
+        """读取近期插件通知中的文件名，用于升级时安全补发旧队列漏项。"""
+        message_oper = getattr(getattr(self, "chain", None), "messageoper", None)
+        list_by_page = getattr(message_oper, "list_by_page", None)
+        if not callable(list_by_page):
+            return None
+        notified: Set[str] = set()
+        try:
+            for page in range(1, 11):
+                messages = list_by_page(page=page, count=100) or []
+                if not messages:
+                    break
+                for message in messages:
+                    mtype = getattr(message, "mtype", None)
+                    if isinstance(mtype, MessageType):
+                        mtype = mtype.value
+                    if mtype not in (MessageType.Plugin.value, "插件"):
+                        continue
+                    text = str(getattr(message, "text", "") or "")
+                    for line in text.splitlines():
+                        if line.startswith("文件："):
+                            name = line.split("：", 1)[1].strip()
+                            if name:
+                                notified.add(Path(name).name)
+        except Exception as error:
+            logger.warning("STRM逐条通知：读取通知历史失败，跳过升级补发（%s）", type(error).__name__)
+            return None
+        return notified
+
+    def _upgrade_state(
+        self,
+        state: Dict[str, dict],
+        files_by_root: Dict[str, Dict[str, float]],
+        legacy_roots: Set[str],
+        legacy_known: Dict[str, Set[str]],
+        now: float,
+    ) -> int:
+        """迁移旧状态并只补发近期且未出现在通知历史中的 STRM。"""
+        meta = state.get(_STATE_META_KEY) or {}
+        try:
+            version = int(meta.get("version", 0))
+        except (TypeError, ValueError):
+            version = 0
+        if version >= _STATE_VERSION:
+            return 0
+
+        notified = self._recent_notified_files()
+        window = self._number("recovery_window", 172800, 0, 604800)
+        recovered = 0
+        for root_key in legacy_roots:
+            record = state.get(root_key)
+            files = files_by_root.get(root_key, {})
+            if not isinstance(record, dict):
+                continue
+            # poll() 已先用当前扫描结果补齐了 files；旧 known 必须从快照读取，
+            # 否则会把所有候选误看成“刚刚才发现”，从而无法按通知历史做补漏。
+            known = set(legacy_known.get(root_key, set()))
+            pending = dict(record.get("pending", {})) if isinstance(record.get("pending"), dict) else {}
+            if notified is not None and window > 0:
+                for path, modified in files.items():
+                    if path not in known or now - float(modified) > window:
+                        continue
+                    if Path(path).name in notified or path in pending:
+                        continue
+                    pending[path] = min(float(modified), now)
+                    recovered += 1
+            record["known"] = sorted(set(known) | set(files))
+            record["files"] = dict(sorted(files.items()))
+            record["pending"] = dict(sorted(pending.items()))
+            state[root_key] = record
+
+        state[_STATE_META_KEY] = {
+            "version": _STATE_VERSION,
+            "recovered": recovered,
+        }
+        return recovered
 
     def get_service(self) -> List[Dict[str, Any]]:
         """注册单实例周期扫描任务。"""
@@ -173,10 +284,14 @@ class StrmNotify(_PluginBase):
             if not self._enabled:
                 return
             state = self._normalize_state(self.get_data("state") or {})
-            budget = self._number("batch", 10, 1, 100)
+            budget = self._number("batch", 50, 1, 200)
             wait = self._number("wait", 120, 10, 86400)
+            initial_window = self._number("initial_window", 900, 0, 86400)
             now = time()
             dirty = False
+            files_by_root: Dict[str, Dict[str, float]] = {}
+            legacy_roots: Set[str] = set()
+            legacy_known: Dict[str, Set[str]] = {}
 
             for root in self._roots:
                 key = str(root)
@@ -186,10 +301,32 @@ class StrmNotify(_PluginBase):
                     logger.warning("STRM逐条通知：目录不可用，本轮保留原记录")
                     continue
                 previous = state.get(key)
-                updated = reconcile(previous, files, now)
+                if isinstance(previous, dict) and "files" not in previous:
+                    legacy_roots.add(key)
+                    legacy_known[key] = {str(path) for path in previous.get("known", []) if str(path).strip()}
+                updated = reconcile(
+                    previous,
+                    files,
+                    now,
+                    initial_window=initial_window,
+                )
                 if updated != previous:
                     state[key] = updated
                     dirty = True
+                files_by_root[key] = files
+
+            recovered = self._upgrade_state(state, files_by_root, legacy_roots, legacy_known, now)
+            if recovered:
+                logger.info("STRM逐条通知：升级补发 %s 条近期漏通知", recovered)
+                dirty = True
+            elif _STATE_META_KEY not in state and (not self._roots or len(files_by_root) == len(self._roots)):
+                state[_STATE_META_KEY] = {"version": _STATE_VERSION, "recovered": 0}
+                dirty = True
+
+            # 先落盘发现结果和迁移结果，再开始发消息；进程中断时不会丢掉本轮新队列。
+            if dirty:
+                self.save_data("state", state)
+                dirty = False
 
             for started, root_key, name in pending_candidates(state):
                 if budget <= 0:
@@ -220,7 +357,7 @@ class StrmNotify(_PluginBase):
                 pending.pop(name, None)
                 budget -= 1
                 dirty = True
-                # 每条成功通知立即落盘，重启最多重发当前这一条，不丢后续队列。
+                # 每条提交后立即落盘，重启最多重发当前这一条，不丢后续队列。
                 self.save_data("state", state)
                 dirty = False
 
@@ -262,7 +399,9 @@ class StrmNotify(_PluginBase):
         for key, label, hint, low, high in ((
             "interval", "扫描间隔（秒）", "10–3600 秒", 10, 3600),
             ("wait", "等待 NFO/封面（秒）", "10–86400 秒", 10, 86400),
-            ("batch", "每轮最多通知数", "1–100 条", 1, 100)):
+            ("batch", "每轮最多通知数", "1–200 条", 1, 200),
+            ("initial_window", "首次扫描回溯窗口（秒）", "0–86400 秒；只回溯近期 STRM", 0, 86400),
+            ("recovery_window", "升级补漏窗口（秒）", "0–604800 秒；只执行一次", 0, 604800)):
             numeric_fields.append({
                 "component": "VCol",
                 "props": {"cols": 12, "sm": 4},
@@ -298,7 +437,7 @@ class StrmNotify(_PluginBase):
         fields.append({
             "component": "VAlert",
             "props": {"type": "info", "variant": "tonal", "density": "comfortable", "border": "start", "class": "mt-2"},
-            "text": "新增 STRM 会按进入时间公平轮询各监控目录；仅在同名 NFO 有效后通知。封面缺失会在等待窗口内继续轮询，超时后发送无图通知。通知提交成功才会移除队列，发送异常会自动重试。",
+            "text": "新增 STRM 会按进入时间公平轮询各监控目录；首次扫描只回溯近期文件，旧版本升级会按通知历史排除已发记录后补发漏项。通知提交后立即持久化，发送异常会自动重试。",
         })
         return [{"component": "VForm", "content": fields}], dict(_DEFAULT_CONFIG)
 
@@ -320,7 +459,9 @@ class StrmNotify(_PluginBase):
         pending = sum(len((state.get(str(root)) or {}).get("pending", {})) for root in roots)
         interval = self._number("interval", 30, 10, 3600)
         wait = self._number("wait", 120, 10, 86400)
-        batch = self._number("batch", 10, 1, 100)
+        batch = self._number("batch", 50, 1, 200)
+        initial_window = self._number("initial_window", 900, 0, 86400)
+        recovery_window = self._number("recovery_window", 172800, 0, 604800)
         content = [
             {"component": "VAlert", "props": {"type": "success" if active else "info", "variant": "tonal", "density": "comfortable", "border": "start", "class": "mb-4"},
              "text": f"{status} · 每 {interval} 秒扫描 · 多目录公平轮询"},
@@ -344,6 +485,7 @@ class StrmNotify(_PluginBase):
         content.extend([
             {"component": "h3", "props": {"class": "my-3"}, "text": "通知设置"},
             self._line(f"等待 NFO/封面：{wait} 秒 · 每轮最多通知：{batch} 条"),
+            self._line(f"首次扫描回溯：{initial_window} 秒 · 升级补漏窗口：{recovery_window} 秒"),
             self._line(f"通知渠道：{config.get('channel') or '跟随 MP 通知配置'}"),
             self._line("显示内容：" + ("、".join(label for key, label in (("image", "封面"), ("year", "年份"), ("actors", "演员"), ("tags", "标签"), ("filename", "文件名")) if config.get(key, True)) or "仅标题")),
             {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "class": "mt-4"},

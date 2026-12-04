@@ -1,15 +1,16 @@
 {
     "StrmNotify": {
         "name": "STRM逐条通知",
-        "description": "监控指定目录的新 STRM，等待对应 NFO/封面后发送逐条媒体通知，支持持久化去重",
+        "description": "监控指定目录的新 STRM，等待对应 NFO 后发送逐条媒体通知，支持升级补漏、持久化队列和 MP App",
         "labels": "通知",
-        "version": "3.0.5",
+        "version": "3.0.6",
         "release": true,
         "icon": "https://raw.githubusercontent.com/ranzhigg/MoviePilot-Plugins/main/icons/StrmNotify.svg",
         "author": "ranzhigg",
         "system_version": ">=3.0.0",
         "level": 1,
         "history": {
+            "v3.0.6": "修复首轮扫描漏通知，增加近期回溯、升级补漏、mtime 变更重入队和批量通知上限",
             "v3.0.5": "适配 MoviePilot-App：配置表单改为移动端友好的响应式分组与紧凑输入，详情页统计卡在窄屏自动堆叠并增强状态提示",
             "v3.0.4": "多目录公平轮询、确定性队列排序、V3 原生消息类型与更稳健的文件竞争处理；成功通知逐条落盘，异常自动重试",
             "v3.0.3": "NFO 无封面时按等待窗口轮询，封面超时后再发送无图通知",
