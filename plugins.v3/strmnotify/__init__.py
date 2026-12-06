@@ -39,7 +39,7 @@ class StrmNotify(_PluginBase):
     plugin_name = "STRM逐条通知"
     plugin_desc = "监控指定目录中的新 STRM，等待对应 NFO/封面后发送逐条媒体通知"
     plugin_icon = "https://raw.githubusercontent.com/ranzhigg/MoviePilot-Plugins/main/icons/StrmNotify.svg"
-    plugin_version = "3.0.6"
+    plugin_version = "3.0.7"
     plugin_author = "ranzhigg"
     author_url = "https://github.com/ranzhigg"
     plugin_config_prefix = "strmnotify_"
@@ -53,6 +53,7 @@ class StrmNotify(_PluginBase):
         self._enabled = False
         self._config: Dict[str, Any] = dict(_DEFAULT_CONFIG)
         self._roots: List[Path] = []
+        self._last_poll_stats: Dict[str, Any] = {}
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         """载入配置，新增目录首次扫描时只建立存量基线。"""
@@ -60,6 +61,7 @@ class StrmNotify(_PluginBase):
             self._config = self._normalize_config(config or {})
             self._enabled = bool(self._config["enabled"])
             self._roots = self._normalize_roots(self._config["paths"])
+            self._last_poll_stats = {}
 
     def get_state(self) -> bool:
         """返回插件启用状态。"""
@@ -288,6 +290,15 @@ class StrmNotify(_PluginBase):
             wait = self._number("wait", 120, 10, 86400)
             initial_window = self._number("initial_window", 900, 0, 86400)
             now = time()
+            stats = {
+                "at": now,
+                "scanned": 0,
+                "recovered": 0,
+                "sent": 0,
+                "waiting": 0,
+                "expired": 0,
+                "failed": 0,
+            }
             dirty = False
             files_by_root: Dict[str, Dict[str, float]] = {}
             legacy_roots: Set[str] = set()
@@ -314,6 +325,7 @@ class StrmNotify(_PluginBase):
                     state[key] = updated
                     dirty = True
                 files_by_root[key] = files
+                stats["scanned"] += len(files)
 
             recovered = self._upgrade_state(state, files_by_root, legacy_roots, legacy_known, now)
             if recovered:
@@ -322,6 +334,7 @@ class StrmNotify(_PluginBase):
             elif _STATE_META_KEY not in state and (not self._roots or len(files_by_root) == len(self._roots)):
                 state[_STATE_META_KEY] = {"version": _STATE_VERSION, "recovered": 0}
                 dirty = True
+            stats["recovered"] = recovered
 
             # 先落盘发现结果和迁移结果，再开始发消息；进程中断时不会丢掉本轮新队列。
             if dirty:
@@ -342,20 +355,26 @@ class StrmNotify(_PluginBase):
                         if age >= wait:
                             pending.pop(name, None)
                             dirty = True
+                            stats["expired"] += 1
                             logger.info("STRM逐条通知：等待有效 NFO 超时，跳过一条通知")
+                        else:
+                            stats["waiting"] += 1
                         continue
                     # NFO 可能先落盘、封面稍后才由刮削器补写；窗口内继续轮询，
                     # 到达上限仍无远程封面才发送一条无图通知，避免永久阻塞。
                     if self._config.get("image", True) and not info.get("image"):
                         if age < wait:
+                            stats["waiting"] += 1
                             continue
                         logger.info("STRM逐条通知：等待封面超时，发送无封面通知")
                     self._send_notification(info)
                 except Exception as error:
+                    stats["failed"] += 1
                     logger.warning("STRM逐条通知：处理失败，将重试（%s）", type(error).__name__)
                     continue
                 pending.pop(name, None)
                 budget -= 1
+                stats["sent"] += 1
                 dirty = True
                 # 每条提交后立即落盘，重启最多重发当前这一条，不丢后续队列。
                 self.save_data("state", state)
@@ -363,6 +382,12 @@ class StrmNotify(_PluginBase):
 
             if dirty:
                 self.save_data("state", state)
+            stats["pending"] = sum(
+                len((record or {}).get("pending", {}))
+                for root, record in state.items()
+                if root != _STATE_META_KEY and isinstance(record, dict)
+            )
+            self._last_poll_stats = stats
         finally:
             self._lock.release()
 
@@ -462,9 +487,20 @@ class StrmNotify(_PluginBase):
         batch = self._number("batch", 50, 1, 200)
         initial_window = self._number("initial_window", 900, 0, 86400)
         recovery_window = self._number("recovery_window", 172800, 0, 604800)
+        last_stats = dict(self._last_poll_stats)
+        if last_stats:
+            last_run = (
+                f"最近扫描：发现 {last_stats.get('scanned', 0)} 个，发送 {last_stats.get('sent', 0)} 条，"
+                f"等待 {last_stats.get('waiting', 0)} 条，失败 {last_stats.get('failed', 0)} 条，"
+                f"队列剩余 {last_stats.get('pending', pending)} 条"
+            )
+        else:
+            last_run = "最近扫描：本次进程启动后尚未执行"
         content = [
             {"component": "VAlert", "props": {"type": "success" if active else "info", "variant": "tonal", "density": "comfortable", "border": "start", "class": "mb-4"},
              "text": f"{status} · 每 {interval} 秒扫描 · 多目录公平轮询"},
+            {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "comfortable", "border": "start", "class": "mb-4"},
+             "text": last_run},
             {"component": "VRow", "props": {"class": "mb-2"}, "content": [
                 {"component": "VCol", "props": {"cols": 12, "sm": 4}, "content": [{"component": "VCard", "props": {"variant": "outlined", "class": "h-100"}, "content": [{"component": "VCardText", "content": [self._line(f"已记录 STRM\n{known}", "text-subtitle-1 font-weight-medium")]}]}]},
                 {"component": "VCol", "props": {"cols": 12, "sm": 4}, "content": [{"component": "VCard", "props": {"variant": "outlined", "class": "h-100"}, "content": [{"component": "VCardText", "content": [self._line(f"待处理通知\n{pending}", "text-subtitle-1 font-weight-medium")]}]}]},
