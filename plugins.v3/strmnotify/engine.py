@@ -84,7 +84,7 @@ def reconcile(
     *,
     initial_window: int = 0,
 ) -> dict:
-    """记录文件修改时间，发现新增/重建 STRM，并支持首次扫描近期回溯。"""
+    """记录文件修改时间，发现新增 STRM，并跳过已经通知过的路径。"""
     normalized_files = {}
     for path, modified in files.items():
         try:
@@ -102,8 +102,8 @@ def reconcile(
             "known": sorted(normalized_files),
             "files": dict(sorted(normalized_files.items())),
             "pending": dict(sorted(pending.items())),
+            "sent": [],
         }
-
     known = {str(path) for path in previous.get("known", []) if str(path).strip()}
     previous_pending = previous.get("pending", {})
     pending = {
@@ -111,7 +111,6 @@ def reconcile(
         for path, started in previous_pending.items()
         if str(path) in normalized_files
     } if isinstance(previous_pending, dict) else {}
-
     previous_files = {}
     raw_files = previous.get("files", {})
     if isinstance(raw_files, dict):
@@ -121,20 +120,34 @@ def reconcile(
             except (TypeError, ValueError):
                 continue
 
+    raw_sent = previous.get("sent")
+    if isinstance(raw_sent, dict):
+        sent = {str(path) for path in raw_sent if str(path).strip()}
+    elif isinstance(raw_sent, (list, tuple, set)):
+        sent = {str(path) for path in raw_sent if str(path).strip()}
+    elif "sent" not in previous:
+        # 旧版没有发送账本。已记录且不在待处理队列中的路径已经走过旧版
+        # 生命周期，迁移时视为已通知，避免全量重建再次刷屏。
+        sent = known - set(pending)
+    else:
+        sent = set()
+
     for path in sorted(normalized_files.keys() - known):
-        pending.setdefault(path, now)
+        if path not in sent:
+            pending.setdefault(path, now)
 
     # 同一路径被重新生成/覆盖时也重新排队；旧版状态没有 files 映射时只建立基线。
     for path in sorted(normalized_files.keys() & known):
         old_modified = previous_files.get(path)
-        if old_modified is not None and normalized_files[path] > old_modified + 1:
+        if old_modified is not None and normalized_files[path] > old_modified + 1 and path not in sent:
             pending.setdefault(path, now)
-
     return {
         "known": sorted(normalized_files),
         "files": dict(sorted(normalized_files.items())),
         "pending": {path: pending[path] for path in sorted(pending)},
+        "sent": sorted(sent),
     }
+
 def pending_candidates(state: Dict[str, dict]) -> List[Tuple[float, str, str]]:
     """按进入待处理队列的时间返回所有目录候选，保证多目录轮询公平。"""
     candidates: List[Tuple[float, str, str]] = []

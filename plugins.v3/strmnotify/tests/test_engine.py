@@ -51,10 +51,28 @@ class TestEngine(TestCase):
         self.assertEqual(engine.reconcile(state, {"old": 1, "new": 2}, 40)["pending"], {})
 
     def test_delete_and_recreate(self):
-        """已观察到删除后重新创建的路径视作新条目"""
+        """未通知的路径删除后重新创建仍视作新条目"""
         state = engine.reconcile(None, {"file": 1}, 10)
         state = engine.reconcile(state, {}, 20)
         self.assertEqual(engine.reconcile(state, {"file": 2}, 30)["pending"], {"file": 30})
+
+    def test_notified_path_survives_full_rebuild(self):
+        """全量重建已通知路径时不重新进入待通知队列"""
+        state = {"known": ["file"], "pending": {}, "sent": ["file"]}
+        state = engine.reconcile(state, {}, 20)
+        rebuilt = engine.reconcile(state, {"file": 2}, 30)
+        self.assertEqual(rebuilt["pending"], {})
+        self.assertEqual(rebuilt["sent"], ["file"])
+
+    def test_legacy_state_migrates_known_paths(self):
+        """旧版状态迁移时把已知且非待处理路径纳入发送账本"""
+        state = engine.reconcile(
+            {"known": ["old", "pending"], "pending": {"pending": 20}},
+            {"old": 9, "pending": 2, "new": 1},
+            30,
+        )
+        self.assertEqual(state["sent"], ["old"])
+        self.assertEqual(state["pending"], {"pending": 20, "new": 30})
 
     def test_reconcile_and_pending_candidates_are_deterministic(self):
         """多目录队列按时间、目录和文件名稳定排序，避免单目录长期占满配额"""

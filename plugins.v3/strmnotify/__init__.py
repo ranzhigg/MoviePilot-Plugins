@@ -30,7 +30,7 @@ _DEFAULT_CONFIG = {
     "filename": True,
 }
 _STATE_META_KEY = "__strmnotify_meta__"
-_STATE_VERSION = 2
+_STATE_VERSION = 3
 
 
 class StrmNotify(_PluginBase):
@@ -39,7 +39,7 @@ class StrmNotify(_PluginBase):
     plugin_name = "STRM逐条通知"
     plugin_desc = "监控指定目录中的新 STRM，等待对应 NFO/封面后发送逐条媒体通知"
     plugin_icon = "https://raw.githubusercontent.com/ranzhigg/MoviePilot-Plugins/main/icons/StrmNotify.svg"
-    plugin_version = "3.0.7"
+    plugin_version = "3.0.8"
     plugin_author = "ranzhigg"
     author_url = "https://github.com/ranzhigg"
     plugin_config_prefix = "strmnotify_"
@@ -102,7 +102,7 @@ class StrmNotify(_PluginBase):
 
     @staticmethod
     def _normalize_state(raw: Any) -> Dict[str, dict]:
-        """清理持久化状态，兼容旧版 known/pending 队列并保留状态版本。"""
+        """清理持久化状态，兼容旧版文件快照并迁移已通知路径账本。"""
         if not isinstance(raw, dict):
             return {}
         state: Dict[str, dict] = {}
@@ -147,6 +147,18 @@ class StrmNotify(_PluginBase):
             }
             if has_files:
                 entry["files"] = dict(sorted(files.items()))
+            raw_sent = record.get("sent")
+            if isinstance(raw_sent, dict):
+                sent = {str(path) for path in raw_sent if str(path).strip()}
+            elif isinstance(raw_sent, (list, tuple, set)):
+                sent = {str(path) for path in raw_sent if str(path).strip()}
+            elif "sent" not in record:
+                # 旧版没有发送账本。已知且不在待处理队列中的路径已经走过
+                # 旧版生命周期，迁移为已通知，阻断全量重建重复发送。
+                sent = set(known) - set(pending)
+            else:
+                sent = set()
+            entry["sent"] = sorted(sent)
             state[str(root)] = entry
         return state
 
@@ -208,17 +220,23 @@ class StrmNotify(_PluginBase):
             # 否则会把所有候选误看成“刚刚才发现”，从而无法按通知历史做补漏。
             known = set(legacy_known.get(root_key, set()))
             pending = dict(record.get("pending", {})) if isinstance(record.get("pending"), dict) else {}
+            sent = {str(path) for path in record.get("sent", []) if str(path).strip()}
             if notified is not None and window > 0:
                 for path, modified in files.items():
-                    if path not in known or now - float(modified) > window:
+                    if path in sent or path not in known or now - float(modified) > window:
                         continue
-                    if Path(path).name in notified or path in pending:
+                    if Path(path).name in notified:
+                        sent.add(path)
+                        pending.pop(path, None)
+                        continue
+                    if path in pending:
                         continue
                     pending[path] = min(float(modified), now)
                     recovered += 1
             record["known"] = sorted(set(known) | set(files))
             record["files"] = dict(sorted(files.items()))
             record["pending"] = dict(sorted(pending.items()))
+            record["sent"] = sorted(sent)
             state[root_key] = record
 
         state[_STATE_META_KEY] = {
@@ -373,10 +391,15 @@ class StrmNotify(_PluginBase):
                     logger.warning("STRM逐条通知：处理失败，将重试（%s）", type(error).__name__)
                     continue
                 pending.pop(name, None)
+                sent = set(record.get("sent", []))
+                sent.add(name)
+                record["sent"] = sorted(sent)
                 budget -= 1
                 stats["sent"] += 1
                 dirty = True
                 # 每条提交后立即落盘，重启最多重发当前这一条，不丢后续队列。
+                # 每条成功通知立即落盘；即使全量任务删除并重建 STRM，
+                # 已通知路径仍由 sent 账本拦截，不会再次刷屏。
                 self.save_data("state", state)
                 dirty = False
 
