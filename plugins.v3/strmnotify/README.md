@@ -1,6 +1,6 @@
 # STRM逐条通知
 
-MoviePilot V3 独立通知插件。监控指定目录内新出现的 STRM，等待同名 NFO 和远程封面，通过 MoviePilot 通知渠道发送媒体标题、年份、演员、标签、文件名和封面。
+MoviePilot V3 独立通知插件。监控指定目录内新出现的 STRM，等待同名 NFO 和远程封面，通过 MoviePilot 通知渠道发送媒体信息。标题和正文支持与 MP V3 通知模板一致的 Jinja2 表达式，并在沙箱环境中渲染。
 
 ## 设置
 
@@ -13,6 +13,20 @@ MoviePilot V3 独立通知插件。监控指定目录内新出现的 STRM，等�
 - 升级补漏窗口：默认 172800 秒，仅在旧状态升级时执行一次，并按 MP 通知历史中的文件名排除已发记录
 - 通知渠道：默认跟随 MP 配置，也可选择渠道；请在 MP 通知设置里允许插件消息
 - 封面、年份、演员、标签、文件名：分别可开关
+- 通知标题/正文模板：支持 `{{ title }}` 插值和 `{% if plot %}...{% endif %}` 条件；未配置的 NFO 字段为空，模板长度及输出长度受限
+
+### 模板变量
+
+`title`、`original_title`、`media_type`、`year`、`premiered`、`plot`、`tagline`、`rating`、`mpaa`、`actors`、`directors`、`genres`、`tags`、`studio`、`season`、`episode`、`episode_code`、`show_title`、`tmdb_id`、`imdb_id`、`file`。列表字段会格式化为逗号分隔文本。年份、演员、标签和文件名开关会将对应模板变量置空；封面开关控制消息图片。
+
+示例正文：
+
+```jinja2
+{% if media_type %}类型：{{ media_type }}
+{% endif %}{% if year %}年份：{{ year }}
+{% endif %}{% if episode_code %}分集：{{ episode_code }}
+{% endif %}{% if plot %}简介：{{ plot }}{% endif %}
+```
 
 ## 行为边界
 

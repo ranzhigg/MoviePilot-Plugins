@@ -61,17 +61,47 @@ def metadata(path: Path, now: float) -> Optional[dict]:
     def value(tag):
         return (tree.findtext(tag) or "").strip()
 
+    def values(tag, child=None, limit=20):
+        nodes = tree.findall(tag)
+        if child:
+            nodes = [node.find(child) for node in nodes]
+        return [node.text.strip() for node in nodes if node is not None and node.text and node.text.strip()][:limit]
+
     title = value("title")
     if not title:
         return None
     image = value("cover") or value("thumb") or value("fanart/thumb")
     if urlparse(image).scheme not in {"http", "https"}:
         image = None
+    ids = {}
+    for node in tree.findall("uniqueid"):
+        if node.text and node.text.strip():
+            ids[str(node.get("type") or "").casefold()] = node.text.strip()
+    kind = {"movie": "电影", "episodedetails": "剧集", "musicvideo": "音乐视频"}[tree.tag]
+    season = value("season")
+    episode = value("episode")
+    episode_code = f"S{int(season):02d}E{int(episode):02d}" if season.isdigit() and episode.isdigit() else ""
     return {
         "title": title,
+        "original_title": value("originaltitle"),
+        "media_type": kind,
         "year": value("year"),
-        "actors": [n.text.strip() for n in tree.findall("actor/name") if n.text][:5],
+        "premiered": value("premiered"),
+        "plot": value("plot"),
+        "tagline": value("tagline"),
+        "rating": value("rating"),
+        "mpaa": value("mpaa"),
+        "actors": values("actor/name", limit=10),
+        "directors": values("director", limit=10),
         "tags": [n.text.strip() for n in tree.findall("tag") if n.text][:6],
+        "genres": values("genre", limit=10),
+        "studio": value("studio"),
+        "season": season,
+        "episode": episode,
+        "episode_code": episode_code,
+        "show_title": value("showtitle"),
+        "tmdb_id": ids.get("tmdb", ""),
+        "imdb_id": ids.get("imdb", ""),
         "image": image,
         "file": path.name,
     }

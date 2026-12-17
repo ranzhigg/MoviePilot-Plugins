@@ -6,6 +6,9 @@ from time import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from apscheduler.triggers.interval import IntervalTrigger
+from jinja2 import ChainableUndefined
+from jinja2 import TemplateError
+from jinja2.sandbox import SandboxedEnvironment
 
 from app.plugins import _PluginBase
 from app.schemas import MessageType, NotificationChannel
@@ -14,6 +17,12 @@ from app.sdk.logging import logger
 from .engine import metadata, pending_candidates, reconcile, scan
 
 
+_TEMPLATE_ENV = SandboxedEnvironment(
+    autoescape=False,
+    undefined=ChainableUndefined,
+    trim_blocks=True,
+    lstrip_blocks=True,
+)
 _DEFAULT_CONFIG = {
     "enabled": False,
     "paths": "",
@@ -23,6 +32,21 @@ _DEFAULT_CONFIG = {
     "initial_window": 900,
     "recovery_window": 172800,
     "channel": "",
+    "title_template": "{{ title }} 已入库",
+    "text_template": (
+        "{% if media_type %}类型：{{ media_type }}\n{% endif %}"
+        "{% if year %}年份：{{ year }}\n{% endif %}"
+        "{% if episode_code %}分集：{{ episode_code }}\n{% endif %}"
+        "{% if show_title %}剧集：{{ show_title }}\n{% endif %}"
+        "{% if original_title %}原名：{{ original_title }}\n{% endif %}"
+        "{% if actors %}演员：{{ actors }}\n{% endif %}"
+        "{% if directors %}导演：{{ directors }}\n{% endif %}"
+        "{% if genres %}类型标签：{{ genres }}\n{% endif %}"
+        "{% if tags %}标签：{{ tags }}\n{% endif %}"
+        "{% if rating %}评分：{{ rating }}\n{% endif %}"
+        "{% if plot %}简介：{{ plot }}\n{% endif %}"
+        "{% if file %}文件：{{ file }}{% endif %}"
+    ),
     "image": True,
     "year": True,
     "actors": True,
@@ -37,9 +61,9 @@ class StrmNotify(_PluginBase):
     """监控新增 STRM，等待元数据就绪后逐条发送通知。"""
 
     plugin_name = "STRM逐条通知"
-    plugin_desc = "监控指定目录中的新 STRM，等待对应 NFO/封面后发送逐条媒体通知"
+    plugin_desc = "监控新 STRM，等待 NFO/封面后按可编辑模板逐条通知"
     plugin_icon = "https://raw.githubusercontent.com/ranzhigg/MoviePilot-Plugins/main/icons/StrmNotify.svg"
-    plugin_version = "3.0.8"
+    plugin_version = "3.1.0"
     plugin_author = "ranzhigg"
     author_url = "https://github.com/ranzhigg"
     plugin_config_prefix = "strmnotify_"
@@ -89,6 +113,8 @@ class StrmNotify(_PluginBase):
         normalized["enabled"] = bool(normalized.get("enabled"))
         normalized["paths"] = str(normalized.get("paths") or "")
         normalized["channel"] = str(normalized.get("channel") or "").strip()
+        normalized["title_template"] = str(normalized.get("title_template") or "{{ title }} 已入库")[:5000]
+        normalized["text_template"] = str(normalized.get("text_template") or _DEFAULT_CONFIG["text_template"])[:5000]
         for key in ("image", "year", "actors", "tags", "filename"):
             normalized[key] = bool(normalized.get(key, True))
         return normalized
@@ -276,25 +302,48 @@ class StrmNotify(_PluginBase):
             return None
 
     def _format_message(self, info: Dict[str, Any]) -> str:
-        """按开关构造单条媒体通知正文。"""
-        lines = [str(info.get("title") or "未命名媒体")]
-        for field, label in (("year", "年份"), ("actors", "演员"), ("tags", "标签")):
-            if self._config.get(field, True) and info.get(field):
-                value = info[field]
-                lines.append(f"{label}：{', '.join(value) if isinstance(value, list) else value}")
-        if self._config.get("filename", True) and info.get("file"):
-            lines.append(f"文件：{info['file']}")
-        return "\n".join(lines)
+        """用沙箱化 Jinja 模板渲染正文，兼容 MP 通知模板语法。"""
+        context = dict(info)
+        context["title"] = str(info.get("title") or "未命名媒体")
+        for field, switch in (("year", "year"), ("actors", "actors"), ("tags", "tags"), ("file", "filename")):
+            if not self._config.get(switch, True):
+                context[field] = ""
+        for field in ("actors", "directors", "tags", "genres"):
+            value = context.get(field) or []
+            context[field] = ", ".join(str(item) for item in value) if isinstance(value, (list, tuple)) else str(value)
+        try:
+            rendered = _TEMPLATE_ENV.from_string(self._config["text_template"]).render(**context)
+        except TemplateError as error:
+            logger.warning("STRM逐条通知：正文模板无效，使用兼容正文（%s）", type(error).__name__)
+            rendered = "\n".join(
+                line for line in (
+                    context["title"],
+                    f"年份：{context.get('year')}" if context.get("year") else "",
+                    f"演员：{context.get('actors')}" if context.get("actors") else "",
+                    f"标签：{context.get('tags')}" if context.get("tags") else "",
+                    f"文件：{context.get('file')}" if context.get("file") else "",
+                ) if line
+            )
+        return rendered.strip()[:20000]
 
     def _send_notification(self, info: Dict[str, Any]) -> None:
         """提交一条媒体通知，成功返回后调用方才会确认队列记录。"""
         self.post_message(
             channel=self._message_channel(),
             mtype=MessageType.Plugin,
-            title=f"{info.get('title') or '媒体'} 已入库",
+            title=self._render_title(info),
             text=self._format_message(info),
             image=info.get("image") if self._config.get("image", True) else None,
         )
+
+    def _render_title(self, info: Dict[str, Any]) -> str:
+        """渲染通知标题并限制长度，避免模板输出异常内容。"""
+        try:
+            title = _TEMPLATE_ENV.from_string(self._config["title_template"]).render(**info).strip()
+        except TemplateError as error:
+            logger.warning("STRM逐条通知：标题模板无效，使用兼容标题（%s）", type(error).__name__)
+            title = ""
+        return (title or str(info.get("title") or "媒体 已入库"))[:500]
 
     def poll(self) -> None:
         """扫描所有目录并公平处理待通知队列，失败记录保留到下一轮重试。"""
@@ -428,6 +477,34 @@ class StrmNotify(_PluginBase):
                 "component": "VSwitch",
                 "props": {"model": key, "label": label, "color": "primary", "inset": True, "hideDetails": True},
             })
+        fields.append({
+            "component": "VTextarea",
+            "props": {
+                "model": "title_template",
+                "label": "通知标题模板",
+                "hint": "支持 Jinja2：{{ title }}、{{ year }}、{{ media_type }}、{{ episode_code }}",
+                "persistentHint": True,
+                "rows": 2,
+                "autoGrow": True,
+                "variant": "outlined",
+                "density": "comfortable",
+                "hideDetails": "auto",
+            },
+        })
+        fields.append({
+            "component": "VTextarea",
+            "props": {
+                "model": "text_template",
+                "label": "通知正文模板",
+                "hint": "变量：title、original_title、media_type、year、premiered、plot、tagline、rating、mpaa、actors、directors、genres、tags、studio、season、episode、episode_code、show_title、tmdb_id、imdb_id、file。缺失字段为空；模板在受限沙箱中渲染。",
+                "persistentHint": True,
+                "rows": 8,
+                "autoGrow": True,
+                "variant": "outlined",
+                "density": "comfortable",
+                "hideDetails": "auto",
+            },
+        })
         fields.append({
             "component": "VTextarea",
             "props": {
